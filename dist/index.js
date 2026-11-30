@@ -36030,6 +36030,13 @@ const nameChar11 =
 //   supplementary code points rather than lone surrogates (which are illegal XML).
 // ---------------------------------------------------------------------------
 
+// XML whitespace production S ::= (#x20 | #x9 | #xD | #xA)+ (same in 1.0 and 1.1).
+// Deliberately NOT JS `\s`: `\s` also matches U+1680 and U+FEFF, which are valid
+// NameChars, so `[NameChar]+(?:\s+[NameChar]+)*` has overlapping quantifiers and
+// backtracks exponentially on a failing match (ReDoS). The separator class must
+// stay disjoint from the NameChar class.
+const XML_WS = '\\x20\\x09\\x0D\\x0A';
+
 const buildRegexes = (startChar, char, flags = '') => {
   const ncStart = startChar.replace(':', '');
   const ncChar = char.replace(':', '');
@@ -36040,7 +36047,7 @@ const buildRegexes = (startChar, char, flags = '') => {
     ncName: new RegExp(`^${ncNamePat}$`, flags),
     qName: new RegExp(`^${ncNamePat}(?::${ncNamePat})?$`, flags),
     nmToken: new RegExp(`^[${char}]+$`, flags),
-    nmTokens: new RegExp(`^[${char}]+(?:\\s+[${char}]+)*$`, flags),
+    nmTokens: new RegExp(`^[${char}]+(?:[${XML_WS}]+[${char}]+)*$`, flags),
   };
 };
 
@@ -36091,7 +36098,7 @@ const getRegexes = (xmlVersion = '1.0', asciiOnly = false) => {
  *   asciiOnly: skip unicode-aware matching, ASCII names only (default false).
  */
 const src_name = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
-  getRegexes(xmlVersion, asciiOnly).name.test(str);
+  typeof str === 'string' && getRegexes(xmlVersion, asciiOnly).name.test(str);
 
 /**
  * Returns true if the string is a valid NCName (Non-Colonized Name).
@@ -36102,7 +36109,7 @@ const src_name = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
  *   asciiOnly: skip unicode-aware matching, ASCII names only (default false).
  */
 const ncName = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
-  getRegexes(xmlVersion, asciiOnly).ncName.test(str);
+  typeof str === 'string' && getRegexes(xmlVersion, asciiOnly).ncName.test(str);
 
 /**
  * Returns true if the string is a valid QName (Qualified Name).
@@ -36113,7 +36120,7 @@ const ncName = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
  *   asciiOnly: skip unicode-aware matching, ASCII names only (default false).
  */
 const qName = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
-  getRegexes(xmlVersion, asciiOnly).qName.test(str);
+  typeof str === 'string' && getRegexes(xmlVersion, asciiOnly).qName.test(str);
 
 /**
  * Returns true if the string is a valid NMToken.
@@ -36124,7 +36131,7 @@ const qName = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
  *   asciiOnly: skip unicode-aware matching, ASCII names only (default false).
  */
 const nmToken = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
-  getRegexes(xmlVersion, asciiOnly).nmToken.test(str);
+  typeof str === 'string' && getRegexes(xmlVersion, asciiOnly).nmToken.test(str);
 
 /**
  * Returns true if the string is a valid NMTokens value.
@@ -36135,7 +36142,7 @@ const nmToken = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
  *   asciiOnly: skip unicode-aware matching, ASCII names only (default false).
  */
 const nmTokens = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
-  getRegexes(xmlVersion, asciiOnly).nmTokens.test(str);
+  typeof str === 'string' && getRegexes(xmlVersion, asciiOnly).nmTokens.test(str);
 
 // ---------------------------------------------------------------------------
 // Memoized validator factory
@@ -36163,6 +36170,9 @@ const nmTokens = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
 
 const PRODUCTIONS = (/* unused pure expression or super */ null && (['name', 'ncName', 'qName', 'nmToken', 'nmTokens']));
 
+// Real tag/attribute vocabularies are short. validate but dont cache
+const MAX_CACHED_LENGTH = 256;
+
 /**
  * Returns a memoized boolean validator function for a single production,
  * with opts fixed at creation time.
@@ -36185,11 +36195,13 @@ const createValidator = (production, { xmlVersion = '1.0', asciiOnly = false, ma
   let cache = new Map();
 
   const validator = (str) => {
+    if (typeof str !== 'string') return false; // never becomes a cache key
+
     const cached = cache.get(str);
     if (cached !== undefined) return cached;
 
     const result = regex.test(str);
-    if (cache.size < maxCacheSize) cache.set(str, result);
+    if (cache.size < maxCacheSize && str.length <= MAX_CACHED_LENGTH) cache.set(str, result);
     return result;
   };
 
@@ -36215,6 +36227,10 @@ const validate = (str, production, { xmlVersion = '1.0', asciiOnly = false } = {
     throw new TypeError(
       `Unknown production "${production}". Must be one of: ${PRODUCTIONS.join(', ')}`
     );
+  }
+
+  if (typeof str !== 'string') {
+    return { valid: false, production, input: str, reason: 'Input must be a string' };
   }
 
   const validators = { name: src_name, ncName, qName, nmToken, nmTokens };
@@ -36317,6 +36333,7 @@ const sanitize = (str, production = 'name', { replacement = '_', asciiOnly = fal
 
   return result || replacement;
 };
+
 ;// CONCATENATED MODULE: ./node_modules/fast-xml-parser/src/xmlparser/DocTypeReader.js
 
 
@@ -40251,6 +40268,56 @@ const SQL_STRICT_PATTERNS = [...sql, ...SQL_STRICT_EXTRA];
 
 /* harmony default export */ const sql_strict = (SQL_STRICT_PATTERNS);
 
+;// CONCATENATED MODULE: ./node_modules/is-unsafe/src/util/decode-entities.js
+/**
+ * Decode the HTML character references that matter for markup-context
+ * detection.
+ *
+ * Browsers decode character references in attribute values before they
+ * interpret a URL, so `javascript&#58;alert(1)` in an href is the
+ * `javascript:` scheme. The HTML/XML/SVG rules match literal characters, so
+ * without this step such payloads slip through.
+ *
+ * Deliberately NOT a full entity decoder. It decodes only:
+ *   - decimal refs  &#58;  &#058;  &#00000058;  &#58   (any leading zeros,
+ *                   trailing ; optional — browsers accept both)
+ *   - hex refs      &#x3a; &#X3A; &#x0000003a; &#x3a   (same)
+ *   - named refs    &colon;  &Tab;  &NewLine;
+ *       Named refs are CASE-SENSITIVE and REQUIRE the trailing ';', exactly
+ *       like a browser (so `&COLON;` and `&colon` are not decoded).
+ *       &Tab; / &NewLine; matter because the URL parser strips tab/newline,
+ *       so `java&Tab;script:` is still a javascript: URL.
+ *
+ * It does NOT decode &amp; (single pass only), so double-encoded text such as
+ * "&amp;lt;script&amp;gt;" stays literal — a browser renders that as text.
+ *
+ * All quantifiers are bounded; no ReDoS risk.
+ *
+ * @param {string} input
+ * @returns {string}
+ */
+const NAMED = Object.freeze({
+  colon: ':',
+  Tab: '\t',
+  NewLine: '\n',
+});
+
+const ENTITY_RE =
+  /&(?:#[xX]0*([0-9a-fA-F]{1,6});?|#0*([0-9]{1,7});?|([a-zA-Z][a-zA-Z0-9]{1,15});)/g;
+
+function decodeEntities(input) {
+  if (input.indexOf('&') === -1) return input;
+
+  return input.replace(ENTITY_RE, (match, hex, dec, name) => {
+    if (name !== undefined) {
+      return Object.prototype.hasOwnProperty.call(NAMED, name) ? NAMED[name] : match;
+    }
+    const cp = hex !== undefined ? parseInt(hex, 16) : parseInt(dec, 10);
+    if (!Number.isFinite(cp) || cp > 0x10ffff) return match;
+    return String.fromCodePoint(cp);
+  });
+}
+
 ;// CONCATENATED MODULE: ./node_modules/is-unsafe/src/contexts/html.js
 /**
  * HTML context patterns.
@@ -40934,6 +41001,11 @@ const LOG_PATTERNS = [
 
 
 
+// Markup contexts are also matched against an entity-decoded copy of the input,
+// because browsers decode HTML character references before interpreting a URL
+// scheme (e.g. javascript&#58;… is a javascript: URL).
+
+
 // ─── VALID_CONTEXTS convenience re-export ─────────────────────────────────
 // Importing this pulls in ALL contexts. Use it only when you need all of them
 // (e.g. for validation UI, tooling, or exhaustive audits).
@@ -40956,6 +41028,12 @@ const LOG_PATTERNS = [
 html.label       = 'HTML';
 xml.label        = 'XML';
 svg.label        = 'SVG';
+
+// Markup contexts: also test an entity-decoded copy (see util/decode-entities.js).
+// Non-markup contexts (SQL, SHELL, LOG, …) are matched byte-for-byte as supplied.
+html.decodeEntities = true;
+xml.decodeEntities  = true;
+svg.decodeEntities  = true;
 sql.label        = 'SQL';
 sql_strict.label = 'SQL-STRICT';
 shell.label      = 'SHELL';
@@ -41051,6 +41129,20 @@ function normalise(context) {
 }
 
 /**
+ * For markup contexts, return an entity-decoded copy of `value` to test
+ * alongside the raw input, or null when there is nothing extra to test.
+ *
+ * @param {string} value
+ * @param {Rule[]} list
+ * @returns {string|null}
+ */
+function decodedCopy(value, list) {
+  if (!list.decodeEntities) return null;
+  const decoded = decodeEntities(value);
+  return decoded === value ? null : decoded;
+}
+
+/**
  * Test value against a single PatternList. Returns the first MatchResult or null.
  *
  * @param {string} value
@@ -41059,8 +41151,9 @@ function normalise(context) {
  */
 function matchList(value, list) {
   const label = list.label ?? 'CUSTOM';
+  const decoded = decodedCopy(value, list);
   for (const rule of list) {
-    if (rule.pattern.test(value)) {
+    if (rule.pattern.test(value) || (decoded !== null && rule.pattern.test(decoded))) {
       return { context: label, id: rule.id, description: rule.description, pattern: rule.pattern };
     }
   }
@@ -41158,8 +41251,9 @@ function allUnsafe(value, context) {
 
   for (const list of lists) {
     const label = list.label ?? 'CUSTOM';
+    const decoded = decodedCopy(value, list);
     for (const rule of list) {
-      if (rule.pattern.test(value)) {
+      if (rule.pattern.test(value) || (decoded !== null && rule.pattern.test(decoded))) {
         results.push({ context: label, id: rule.id, description: rule.description, pattern: rule.pattern });
       }
     }
