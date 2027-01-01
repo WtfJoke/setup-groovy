@@ -4431,6 +4431,9 @@ class StreamHandler extends AsyncResource {
     this.body = body
     this.onInfo = onInfo || null
     this.throwOnError = throwOnError || false
+    // Set once the factory's writable is tracked: from then on its lifecycle
+    // owns the callback, which must not be invoked from onError.
+    this.responseStarted = false
 
     if (util.isStream(body)) {
       body.on('error', (err) => {
@@ -4509,12 +4512,16 @@ class StreamHandler extends AsyncResource {
         }
 
         this.callback = null
-        this.runInAsyncScope(callback, null, err || null, { opaque, trailers })
+        if (callback) {
+          this.runInAsyncScope(callback, null, err || null, { opaque, trailers })
+        }
 
         if (err) {
           abort()
         }
       })
+
+      this.responseStarted = true
     }
 
     res.on('drain', resume)
@@ -4558,7 +4565,7 @@ class StreamHandler extends AsyncResource {
     if (res) {
       this.res = null
       util.destroy(res, err)
-    } else if (callback) {
+    } else if (callback && !this.responseStarted) {
       this.callback = null
       queueMicrotask(() => {
         this.runInAsyncScope(callback, null, err, { opaque })
@@ -8343,9 +8350,31 @@ class Parser {
   finish () {
     assert(currentParser === null)
     assert(this.ptr != null)
-    assert(!this.paused)
 
     const { llhttp } = this
+
+    // The peer closed the connection. If the body parser was paused by
+    // backpressure we must finish parsing before signalling EOF, otherwise
+    // llhttp_finish() would crash (it used to assert !paused) or report a
+    // half-parsed message. Backpressure is advisory here: onData keeps buffering
+    // delivered bytes into the response stream, so resume across pauses and
+    // drain whatever is still buffered on the socket. A Content-Length/chunked
+    // body reaches on_message_complete during execute(); an EOF-delimited body
+    // stays paused (its length is unknown) and is completed by llhttp_finish().
+    if (this.paused) {
+      let data
+      do {
+        llhttp.llhttp_resume(this.ptr)
+        this.paused = false
+        data = this.socket.read() || EMPTY_BUF
+        this.execute(data)
+      } while (this.paused && data.length > 0)
+
+      if (this.paused) {
+        llhttp.llhttp_resume(this.ptr)
+        this.paused = false
+      }
+    }
 
     let ret
 
@@ -11307,18 +11336,36 @@ class EnvHttpProxyAgent extends DispatcherBase {
 
     const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts
 
-    this[kNoProxyAgent] = new Agent(agentOpts)
+    // The environment picks the route (direct, NO_PROXY or proxied), so the
+    // TLS options for the target must apply on every route, merged the same
+    // way: field by field, `connect` over `requestTls` over `tls`. The direct
+    // Agent reads them from `connect` and `tls`, a ProxyAgent from
+    // `requestTls`. A `connect` function is a custom connector: it is used
+    // as-is on direct routes and cannot be applied to the target of a proxy.
+    const { connect, tls, requestTls } = agentOpts
+    const connectOpts = typeof connect === 'function' ? undefined : connect
+    const tlsOpts = typeof tls === 'object' ? tls : undefined
+
+    this[kNoProxyAgent] = new Agent(
+      requestTls && typeof connect !== 'function'
+        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
+        : agentOpts
+    )
+
+    const proxyOpts = connectOpts || tlsOpts
+      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
+      : agentOpts
 
     const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY
     if (HTTP_PROXY) {
-      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY })
+      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY })
     } else {
       this[kHttpProxyAgent] = this[kNoProxyAgent]
     }
 
     const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY
     if (HTTPS_PROXY) {
-      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY })
+      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY })
     } else {
       this[kHttpsProxyAgent] = this[kHttpProxyAgent]
     }
@@ -12038,7 +12085,10 @@ class ProxyAgent extends DispatcherBase {
       : []
     this[kRequestTls] = opts.requestTls
     this[kProxyTls] = opts.proxyTls
-    this[kProxyHeaders] = opts.headers || {}
+    // Copy the caller's headers: proxy-authorization is added below, and it
+    // must not leak into an object the caller shares with other agents (such
+    // as the HTTP and HTTPS proxies of an EnvHttpProxyAgent) or requests.
+    this[kProxyHeaders] = { ...opts.headers }
     this[kTunnelProxy] = proxyTunnel
 
     if (opts.auth && opts.token) {
@@ -12253,6 +12303,9 @@ const globalDispatcher = Symbol.for('undici.globalDispatcher.1')
 const { InvalidArgumentError } = __nccwpck_require__(8707)
 const Agent = __nccwpck_require__(7405)
 
+// Fallback storage for when globalThis is not extensible (e.g. frozen)
+let fallbackDispatcher
+
 if (getGlobalDispatcher() === undefined) {
   setGlobalDispatcher(new Agent())
 }
@@ -12261,16 +12314,27 @@ function setGlobalDispatcher (agent) {
   if (!agent || typeof agent.dispatch !== 'function') {
     throw new InvalidArgumentError('Argument agent must implement Agent')
   }
-  Object.defineProperty(globalThis, globalDispatcher, {
-    value: agent,
-    writable: true,
-    enumerable: false,
-    configurable: false
-  })
+
+  try {
+    Object.defineProperty(globalThis, globalDispatcher, {
+      value: agent,
+      writable: true,
+      enumerable: false,
+      configurable: false
+    })
+  } catch (err) {
+    // globalThis is not extensible (e.g. Object.freeze(globalThis))
+    // Use fallback storage instead
+    if (err instanceof TypeError) {
+      fallbackDispatcher = agent
+      return
+    }
+    throw err
+  }
 }
 
 function getGlobalDispatcher () {
-  return globalThis[globalDispatcher]
+  return globalThis[globalDispatcher] ?? fallbackDispatcher
 }
 
 module.exports = {
@@ -12453,8 +12517,17 @@ class RedirectHandler {
     // Remove headers referring to the original URL.
     // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
     // https://tools.ietf.org/html/rfc7231#section-6.4
-    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin)
+    // this.opts.origin may be a URL object or a non-canonical string, while
+    // origin is always URL.origin, so compare normalized origins.
+    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin
+    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin)
     this.opts.path = path
+    if (crossOrigin && this.opts.servername != null) {
+      // A TLS servername chosen for the original host must not be used to
+      // verify the certificate of another origin. Let the next request derive
+      // it from the new host instead.
+      this.opts.servername = null
+    }
     this.opts.origin = origin
     this.opts.maxRedirections = 0
     this.opts.query = null
@@ -29041,7 +29114,7 @@ const {
   kReceivedClose,
   kResponse
 } = __nccwpck_require__(1216)
-const { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = __nccwpck_require__(8625)
+const { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = __nccwpck_require__(8625)
 const { channels } = __nccwpck_require__(2414)
 const { CloseEvent } = __nccwpck_require__(5188)
 const { makeRequest } = __nccwpck_require__(9967)
@@ -29140,7 +29213,10 @@ function establishWebSocketConnection (url, protocols, client, ws, onEstablish, 
       // 1. If response is a network error or its status is not 101,
       //    fail the WebSocket connection.
       if (response.type === 'error' || response.status !== 101) {
-        failWebsocketConnection(ws, 'Received network error or non-101 status code.')
+        // close() aborts the fetch after it has already failed the connection.
+        if (isConnecting(ws)) {
+          failWebsocketConnection(ws, 'Received network error or non-101 status code.')
+        }
         return
       }
 
@@ -30701,7 +30777,7 @@ module.exports = {
 
 const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = __nccwpck_require__(1216)
 const { states, opcodes } = __nccwpck_require__(736)
-const { ErrorEvent, createFastMessageEvent } = __nccwpck_require__(5188)
+const { ErrorEvent, CloseEvent, createFastMessageEvent } = __nccwpck_require__(5188)
 const { isUtf8 } = __nccwpck_require__(4573)
 const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = __nccwpck_require__(1900)
 
@@ -30901,11 +30977,26 @@ function failWebsocketConnection (ws, reason) {
     response.socket.destroy()
   }
 
+  // A connection that was never established has no socket close listener,
+  // so the connection is closed here instead of in onSocketClose.
+  const wasConnecting = isConnecting(ws)
+
+  if (wasConnecting) {
+    ws[kReadyState] = states.CLOSED
+  }
+
   if (reason) {
     // TODO: process.nextTick
     fireEvent('error', ws, (type, init) => new ErrorEvent(type, init), {
       error: new Error(reason),
       message: reason
+    })
+  }
+
+  if (wasConnecting) {
+    fireEvent('close', ws, (type, init) => new CloseEvent(type, init), {
+      wasClean: false,
+      code: 1006
     })
   }
 }
@@ -40358,8 +40449,9 @@ const HTML_PATTERNS = [
   {
     id: 'html-inline-event-handler',
     description: 'Inline event handler attributes: onclick=, onerror=, onload=, etc.',
-    // \bon ensures we match a word boundary so "phonetic=" is not caught
-    pattern: /\bon\w{1,30}\s*=/i,
+    // Attribute position only: start of input, whitespace, `/`, a closing quote, or an entity for one.
+    // `\b` alone also matches after `?`/`&` in URLs.
+    pattern: /(?:^|[\s"'/<]|&(?:quot|apos|sol);?)on\w{1,30}\s*=/i,
   },
   {
     id: 'html-entity-obfuscated-script',
@@ -40549,12 +40641,13 @@ const SVG_PATTERNS = [
   {
     id: 'svg-event-handler',
     description: 'SVG-specific event handler attributes: onload=, onerror=, onactivate=, etc.',
-    pattern: /\bon(?:load|error|activate|begin|end|repeat|focus|blur|click|mouse\w{1,20}|key\w{1,20})\s*=/i,
+    // Attribute position only, including &quot; &apos; &sol; before on*=.
+    pattern: /(?:^|[\s"'/<]|&(?:quot|apos|sol);?)on(?:load|error|activate|begin|end|repeat|focus|blur|click|mouse\w{1,20}|key\w{1,20})\s*=/i,
   },
   {
     id: 'svg-handler-generic',
     description: 'Generic on* handler catch-all for SVG attributes',
-    pattern: /\bon\w{1,30}\s*=/i,
+    pattern: /(?:^|[\s"'/<]|&(?:quot|apos|sol);?)on\w{1,30}\s*=/i,
   },
   {
     id: 'svg-filter-feimage',
